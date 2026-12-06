@@ -1,294 +1,465 @@
-import yfinance as yf
-import pandas as pd
-import numpy as np
-from datetime import datetime, UTC
-from fredapi import Fred
+"""Build the market-indicator matrix used in Igor Doroshenko's weekly reviews.
+
+Each signal follows the rule described in the series (episode numbers in
+brackets). Where the videos leave a parameter open, the value chosen here is a
+named constant marked "NOT STATED".
+"""
+
 import json
 import os
 import sqlite3
+import sys
+from datetime import datetime, timezone
 
-# ---------- CONFIG ----------
-FRED_API_KEY = os.getenv("FRED_API_KEY")
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+METHOD_VERSION = 2
 DATA_DIRS = ["data", "docs/data"]
-for data_dir in DATA_DIRS:
-    os.makedirs(data_dir, exist_ok=True)
-    os.makedirs(os.path.join(data_dir, "history"), exist_ok=True)
+MISSING = "missing data"
 
-fred = Fred(api_key=FRED_API_KEY)
+# Enough history for the 200-day credit ratio average and 22-week EMA.
+PRICE_PERIOD = "2y"
 
+# [#2, #7, #17, #34] VIX below 15 is bullish, above 15 bearish.
+VIX_THRESHOLD = 15.0
 
-# ---------- SAFE DOWNLOAD ----------
-def safe_download(ticker, period="6mo"):
-    df = yf.download(ticker, period=period, progress=False)
+# [#4] Junk-bond ETFs: "both moving averages are rising and price trades above
+# them" = uptrend; sideways = neutral. NOT STATED: which two averages. 22 and
+# 50 are the short and middle averages on his charts (#7: 22, 50 and 200).
+ETF_EMA_SPANS = (22, 50)
 
-    if df is None or df.empty:
-        return None
+# [#5, #22] SPX relative to junk bonds, judged by eye on an overlay chart.
+# NOT STATED: any number. The SPX/junk-bond ratio is compared with its own
+# 200-day mean; within +/-2% counts as "behaving the same" (neutral).
+CREDIT_RATIO_MA = 200
+CREDIT_RATIO_BAND = 0.02
 
-    def as_series(value):
-        if isinstance(value, pd.Series):
-            return value
-        if isinstance(value, pd.DataFrame):
-            if value.shape[1] == 0:
-                return None
-            return value.iloc[:, 0]
-        return value
+# [#7] Long-term SPX: direction of the 22-week EMA on the weekly chart.
+SPX_WEEKLY_EMA_SPAN = 22
 
-    # Case 1: standard columns
-    if "Adj Close" in df.columns:
-        return as_series(df["Adj Close"])
+# [#8, #13, #33] New highs vs new lows over 20 days ("за 20-дневный период").
+# He reads Barchart's counts for the whole US market with a 500-stock line.
+# NOT STATED / data gap: Barchart has no free feed, so the counts are rebuilt
+# from S&P 500 members and the 500 line becomes a share of the universe.
+NHNL_WINDOW = 20
+NHNL_LOWS_PCT = 0.10
+SP500_CONSTITUENTS_URL = (
+    "https://raw.githubusercontent.com/datasets/s-and-p-500-companies/"
+    "main/data/constituents.csv"
+)
 
-    if "Close" in df.columns:
-        return as_series(df["Close"])
-
-    # Case 2: MultiIndex columns (common in GitHub Actions)
-    if isinstance(df.columns, pd.MultiIndex):
-        for col in ["Adj Close", "Close"]:
-            try:
-                return as_series(df.xs(col, level=0, axis=1))
-            except KeyError:
-                continue
-
-    return None
-
-
-# ---------- 1. CORE ASSETS ----------
-data = {}
-
-data["VIX"] = safe_download("^VIX")
-data["SPX"] = safe_download("^GSPC")
-data["HYG"] = safe_download("HYG")
-data["JNK"] = safe_download("JNK")
-
-# ---------- 2. VIX TERM STRUCTURE ----------
-
-vix = data["VIX"]
-
-if vix is None:
-    raise Exception("VIX not available – cannot proceed")
-
-
-def download_first_available(candidates, periods=("5d", "1mo", "3mo", "6mo")):
-    """Try a list of Yahoo tickers and periods and return the first non-empty Series."""
-    for period in periods:
-        for t in candidates:
-            s = safe_download(t, period=period)
-            if s is not None and not s.empty:
-                return s
-    return None
-
-
-# Yahoo Finance has historically used different tickers for these Cboe indices.
-# Prefer the currently common tickers, but fall back to the older ones.
-VXST = download_first_available(["^VIX9D", "^VXST"])  # 9-day VIX
-VXV = download_first_available(["^VIX3M", "^VXV"])  # 3-month VIX
-VXMT = download_first_available(["^VIX6M", "^VXMT"])  # 6-month VIX
-
-if VXST is None or VXV is None or VXMT is None:
-    # Do not hard-fail; proceed with a neutral multi-vix signal.
-    print(
-        "Warning: VIX term structure not fully available; "
-        "multi_vix signal will be set to 'neutral'."
-    )
-
-
-# ---------- 3. MULTI-VIX SIGNAL ----------
-def last_value(x):
-    if x is None:
-        return None
-    if isinstance(x, pd.Series):
-        return float(x.dropna().iloc[-1])
-    if isinstance(x, pd.DataFrame):
-        if x.shape[1] == 0:
-            raise ValueError("Empty DataFrame passed to last_value")
-        return float(x.iloc[:, 0].dropna().iloc[-1])
-    return float(x)
-
-
-latest = {
-    "VXST": last_value(VXST),
-    "VIX": last_value(vix),
-    "VXV": last_value(VXV),
-    "VXMT": last_value(VXMT),
-    "HYG": last_value(data["HYG"]),
-    "JNK": last_value(data["JNK"]),
+# [#6, #13, #14] Treasury curve from 3 months to 30 years.
+YIELD_SERIES = {
+    "3M": "DGS3MO",
+    "2Y": "DGS2",
+    "5Y": "DGS5",
+    "7Y": "DGS7",
+    "10Y": "DGS10",
+    "20Y": "DGS20",
+    "30Y": "DGS30",
 }
 
 
-def multi_vix_signal(v):
-    # If we can't compute the full curve, fall back to missing data.
-    if any(v.get(k) is None for k in ["VXST", "VIX", "VXV", "VXMT"]):
-        return "missing data"
+# ---------- DOWNLOADS ----------
+def _field_frame(df, field):
+    """Return one price field as a DataFrame with one column per ticker."""
+    if df is None or df.empty:
+        return None
+    if isinstance(df.columns, pd.MultiIndex):
+        if field not in df.columns.get_level_values(0):
+            return None
+        return df[field]
+    if field in df.columns:
+        return df[[field]]
+    return None
 
+
+def download_fields(tickers, period, fields=("Close",)):
+    """Download tickers and return {field: DataFrame[ticker columns]}.
+
+    Tickers that fail in the threaded batch (yfinance's cache can report
+    'database is locked') are retried once, one at a time.
+    """
+    tickers = list(tickers)
+    raw = yf.download(
+        tickers, period=period, auto_adjust=True, progress=False, threads=True
+    )
+    out = {}
+    for field in fields:
+        frame = _field_frame(raw, field)
+        if frame is None:
+            frame = pd.DataFrame()
+        frame = frame.reindex(columns=tickers)
+        out[field] = frame
+
+    failed = [t for t in tickers if out[fields[0]][t].dropna().empty]
+    for t in failed:
+        retry = yf.download(t, period=period, auto_adjust=True, progress=False)
+        for field in fields:
+            frame = _field_frame(retry, field)
+            if frame is not None and not frame.empty:
+                out[field] = out[field].combine_first(
+                    frame.iloc[:, :1].set_axis([t], axis=1)
+                )
+    for field in fields:
+        out[field] = out[field].reindex(columns=tickers).sort_index()
+    return out
+
+
+def series_or_none(frame, ticker):
+    if frame is None or ticker not in frame.columns:
+        return None
+    s = frame[ticker].dropna()
+    return s if not s.empty else None
+
+
+def fetch_sp500_symbols():
+    table = pd.read_csv(SP500_CONSTITUENTS_URL)
+    return sorted({s.replace(".", "-") for s in table["Symbol"].dropna()})
+
+
+def fetch_yields():
+    """Latest date on which every maturity has a value: {'3M': 4.1, ...}."""
+    key = os.getenv("FRED_API_KEY")
+    if not key:
+        print("Warning: FRED_API_KEY not set; yield curve will be missing.")
+        return None, None
+    from fredapi import Fred
+
+    fred = Fred(api_key=key)
+    start = (pd.Timestamp.today() - pd.Timedelta(days=60)).strftime("%Y-%m-%d")
+    curve = pd.DataFrame(
+        {k: fred.get_series(code, observation_start=start) for k, code in YIELD_SERIES.items()}
+    ).dropna()
+    if curve.empty:
+        return None, None
+    row = curve.iloc[-1]
+    return {k: float(row[k]) for k in YIELD_SERIES}, curve.index[-1]
+
+
+# ---------- RULES ----------
+def vix_level_signal(vix):
+    if vix is None:
+        return MISSING
+    if vix < VIX_THRESHOLD:
+        return "bullish"
+    if vix > VIX_THRESHOLD:
+        return "bearish"
+    return "neutral"
+
+
+def multi_vix_signal(v):
+    """[#3] Normal order (short < long) is bullish; short-term volatility
+    above long-term is bearish; a bunched or tangled curve is neutral."""
+    keys = ["VXST", "VIX", "VXV", "VXMT"]
+    if any(v.get(k) is None for k in keys):
+        return MISSING
     if v["VXST"] < v["VIX"] < v["VXV"] < v["VXMT"]:
         return "bullish"
-    if v["VXST"] > v["VIX"] > v["VXV"] > v["VXMT"]:
+    if v["VXST"] > v["VXMT"]:
         return "bearish"
     return "neutral"
 
 
-multi_vix = multi_vix_signal(latest)
+def multi_vix_reentry(curve):
+    """[#3] Buy point: short-term volatility was above long-term and has just
+    dropped back below it (VXST crosses under VXMT)."""
+    curve = curve.dropna()
+    if len(curve) < 2:
+        return False
+    prev, today = curve.iloc[-2], curve.iloc[-1]
+    return bool(prev["VXST"] > prev["VXMT"] and today["VXST"] < today["VXMT"])
 
-# ---------- 4. CREDIT SIGNAL ----------
-credit_ratio = data["HYG"] / data["JNK"]
 
-
-# ---------- 4a. HYG/JNK TREND ----------
-def trend_signal(series):
-    ema20_s = series.ewm(span=20).mean().iloc[-1]
-    ema50_s = series.ewm(span=50).mean().iloc[-1]
-    if ema20_s > ema50_s:
+def etf_trend_signal(close):
+    """[#4] Both averages rising and price above both = bullish; both falling
+    and price below both = bearish; anything else (sideways) = neutral."""
+    if close is None or len(close) < 2:
+        return MISSING
+    emas = [close.ewm(span=s, adjust=False).mean() for s in ETF_EMA_SPANS]
+    price = close.iloc[-1]
+    rising = all(e.iloc[-1] > e.iloc[-2] for e in emas)
+    falling = all(e.iloc[-1] < e.iloc[-2] for e in emas)
+    if rising and all(price > e.iloc[-1] for e in emas):
         return "bullish"
-    if ema20_s < ema50_s:
+    if falling and all(price < e.iloc[-1] for e in emas):
         return "bearish"
     return "neutral"
 
 
-hyg_trend = trend_signal(data["HYG"])
-jnk_trend = trend_signal(data["JNK"])
+def junk_bonds_signal(hyg_trend, jnk_trend):
+    """[#4] One 'Junk Bonds' row: HYG and JNK must agree."""
+    if MISSING in (hyg_trend, jnk_trend):
+        return MISSING
+    if hyg_trend == jnk_trend:
+        return hyg_trend
+    return "neutral"
 
-# ---------- 5. NHNL (BREADTH PROXY) ----------
-spx = data["SPX"]
-ema50_spx = spx.ewm(span=50).mean()
-ema200_spx = spx.ewm(span=200).mean()
-nhnl_signal = "bullish" if ema50_spx.iloc[-1] > ema200_spx.iloc[-1] else "bearish"
 
-# ---------- 6. SPX vs CREDIT ----------
-spx_vs_credit = (
-    "overperforms"
-    if (spx / credit_ratio).ewm(span=50).mean().iloc[-1]
-    > (spx / credit_ratio).ewm(span=200).mean().iloc[-1]
-    else "underperforms"
-)
+def credit_index(hyg, jnk):
+    both = pd.concat([hyg, jnk], axis=1, join="inner").dropna()
+    return (both.iloc[:, 0] / both.iloc[0, 0] + both.iloc[:, 1] / both.iloc[0, 1]) / 2
 
-# ---------- 7. SPX LONG TERM ----------
-spx_long_term = "bullish" if ema50_spx.iloc[-1] > ema200_spx.iloc[-1] else "bearish"
 
-# ---------- 8. YIELD CURVE ----------
-y10 = fred.get_series("DGS10").dropna().iloc[-1]
-y2 = fred.get_series("DGS2").dropna().iloc[-1]
-yield_curve = "normal" if (y10 - y2) > 0 else "inverted"
+def spx_vs_credit_signal(spx, hyg, jnk):
+    """[#5, #22] Is SPX running ahead of junk bonds ('overperforms', bearish:
+    SPX tends to fall back to them) or lagging ('underperforms', bullish)?"""
+    if spx is None or hyg is None or jnk is None:
+        return MISSING
+    credit = credit_index(hyg, jnk)
+    ratio = (spx / credit).dropna()
+    if len(ratio) < CREDIT_RATIO_MA:
+        return MISSING
+    deviation = ratio.iloc[-1] / ratio.rolling(CREDIT_RATIO_MA).mean().iloc[-1] - 1
+    if deviation > CREDIT_RATIO_BAND:
+        return "overperforms"
+    if deviation < -CREDIT_RATIO_BAND:
+        return "underperforms"
+    return "neutral"
 
-# ---------- 9. OUTPUT ----------
-date_str = datetime.now(UTC).strftime("%Y-%m-%d")
-output = {
-    "date": date_str,
-    "values": {k: (round(v, 2) if v is not None else None) for k, v in latest.items()},
-    "signals": {
-        "multi_vix": multi_vix,
-        "hyg_trend": hyg_trend,
-        "jnk_trend": jnk_trend,
-        "nhnl": nhnl_signal,
-        "spx_vs_credit": spx_vs_credit,
-        "spx_long_term": spx_long_term,
-        "yield_curve": yield_curve,
-    },
+
+def spx_long_term_signal(spx, now=None):
+    """[#7] Direction of the 22-week EMA on the weekly chart. Only completed
+    weeks are used: he reads the weekly bars after Friday's close, and the
+    script runs mid-week. `now` is New York wall-clock time (for tests)."""
+    if spx is None:
+        return MISSING
+    if now is None:
+        now = pd.Timestamp.now(tz="America/New_York").tz_localize(None)
+    weekly = spx.resample("W-FRI").last().dropna()
+    week_end_close = weekly.index[-1] + pd.Timedelta(hours=16)
+    if now < week_end_close:  # the current week is still open
+        weekly = weekly.iloc[:-1]
+    if len(weekly) < SPX_WEEKLY_EMA_SPAN + 1:
+        return MISSING
+    ema = weekly.ewm(span=SPX_WEEKLY_EMA_SPAN, adjust=False).mean()
+    if ema.iloc[-1] > ema.iloc[-2]:
+        return "bullish"
+    if ema.iloc[-1] < ema.iloc[-2]:
+        return "bearish"
+    return "neutral"
+
+
+def yield_curve_signal(y):
+    """[#6, #13, #14] 3-month above 30-year = inverted; 3-month above any
+    other maturity = partly inverted; otherwise normal."""
+    if not y or any(y.get(k) is None for k in YIELD_SERIES):
+        return MISSING
+    short = y["3M"]
+    if short > y["30Y"]:
+        return "inverted"
+    if any(short > y[k] for k in YIELD_SERIES if k != "3M"):
+        return "partly inverted"
+    return "normal"
+
+
+def nhnl_counts(high, low, window=NHNL_WINDOW):
+    """Per day: stocks at a new `window`-session high / low, and how many
+    stocks had enough history to be counted."""
+    prior_high = high.shift(1).rolling(window, min_periods=window).max()
+    prior_low = low.shift(1).rolling(window, min_periods=window).min()
+    valid = prior_high.notna() & high.notna()
+    return pd.DataFrame(
+        {
+            "nh": (high > prior_high).sum(axis=1),
+            "nl": (low < prior_low).sum(axis=1),
+            "n": valid.sum(axis=1),
+        }
+    )
+
+
+def nhnl_signal(nh, nl, n, lows_pct=NHNL_LOWS_PCT):
+    """[#8] Bullish: more highs than lows and lows under the line.
+    Bearish: more lows than highs and lows over the line. Else neutral."""
+    if not n:
+        return MISSING
+    lows_share = nl / n
+    if nh > nl and lows_share < lows_pct:
+        return "bullish"
+    if nl > nh and lows_share > lows_pct:
+        return "bearish"
+    return "neutral"
+
+
+def nhnl_spike_bounce(counts, lows_pct=NHNL_LOWS_PCT):
+    """[#13, #33] Buy signal: NH - NL was below the -500 line and has just
+    come back above it."""
+    counts = counts[counts["n"] > 0]
+    if len(counts) < 2:
+        return False
+    net = (counts["nh"] - counts["nl"]) / counts["n"]
+    return bool(net.iloc[-2] < -lows_pct and net.iloc[-1] > -lows_pct)
+
+
+# ---------- OUTPUT ----------
+VALUE_COLUMNS = {
+    "VXST": "vxst",
+    "VIX": "vix",
+    "VXV": "vxv",
+    "VXMT": "vxmt",
+    "HYG": "hyg",
+    "JNK": "jnk",
 }
 
 
 def write_sqlite_snapshot(db_path, payload):
+    signal_cols = list(payload["signals"].keys())
+    columns = {"date": "TEXT PRIMARY KEY", "method_version": "INTEGER"}
+    columns.update({c: "REAL" for c in VALUE_COLUMNS.values()})
+    columns.update({c: "TEXT" for c in signal_cols})
+    columns.update(
+        {
+            "values_json": "TEXT",
+            "signals_json": "TEXT",
+            "events_json": "TEXT",
+            "payload_json": "TEXT",
+            "created_at": "TEXT",
+        }
+    )
+
     conn = sqlite3.connect(db_path)
     try:
-        # --- schema migration / compatibility ---
-        # GitHub Actions can reuse a persisted sqlite file across runs. If an older
-        # `signals` table exists, it may miss newer columns (e.g. vxst), causing
-        # INSERT to fail. We auto-migrate by adding missing columns.
-        required_cols = {
-            "date": "TEXT PRIMARY KEY",
-            "vxst": "REAL",
-            "vix": "REAL",
-            "vxv": "REAL",
-            "vxmt": "REAL",
-            "hyg": "REAL",
-            "jnk": "REAL",
-            "multi_vix": "TEXT",
-            "hyg_trend": "TEXT",
-            "jnk_trend": "TEXT",
-            "nhnl": "TEXT",
-            "spx_vs_credit": "TEXT",
-            "spx_long_term": "TEXT",
-            "yield_curve": "TEXT",
-            "values_json": "TEXT NOT NULL",
-            "signals_json": "TEXT NOT NULL",
-            "payload_json": "TEXT NOT NULL",
-            "created_at": "TEXT NOT NULL",
-        }
-
-        # Create table if it doesn't exist (fresh run)
         conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS signals (
-                date TEXT PRIMARY KEY,
-                vxst REAL,
-                vix REAL,
-                vxv REAL,
-                vxmt REAL,
-                hyg REAL,
-                jnk REAL,
-                multi_vix TEXT,
-                hyg_trend TEXT,
-                jnk_trend TEXT,
-                nhnl TEXT,
-                spx_vs_credit TEXT,
-                spx_long_term TEXT,
-                yield_curve TEXT,
-                values_json TEXT NOT NULL,
-                signals_json TEXT NOT NULL,
-                payload_json TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-            """
+            "CREATE TABLE IF NOT EXISTS signals (date TEXT PRIMARY KEY)"
         )
-
-        # If the table existed already, ensure it has all required columns.
-        existing_cols = {
-            row[1] for row in conn.execute("PRAGMA table_info(signals)").fetchall()
-        }
-        for col, col_type in required_cols.items():
-            if col not in existing_cols:
-                # SQLite only supports ADD COLUMN (no IF NOT EXISTS), so we guard.
-                # Primary key can't be added after the fact; but in practice any
-                # existing table already has a date column.
-                if col == "date":
-                    continue
+        existing = {row[1] for row in conn.execute("PRAGMA table_info(signals)")}
+        for col, col_type in columns.items():
+            if col not in existing:
                 conn.execute(f"ALTER TABLE signals ADD COLUMN {col} {col_type}")
+
+        row = {
+            "date": payload["date"],
+            "method_version": payload["method_version"],
+            "values_json": json.dumps(payload["values"], separators=(",", ":")),
+            "signals_json": json.dumps(payload["signals"], separators=(",", ":")),
+            "events_json": json.dumps(payload["events"], separators=(",", ":")),
+            "payload_json": json.dumps(payload, separators=(",", ":")),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        row.update({col: payload["values"].get(k) for k, col in VALUE_COLUMNS.items()})
+        row.update({c: payload["signals"][c] for c in signal_cols})
+
+        names = ", ".join(row)
+        marks = ", ".join("?" for _ in row)
         conn.execute(
-            """
-            INSERT OR REPLACE INTO signals
-                (
-                    date, vxst, vix, vxv, vxmt, hyg, jnk,
-                    multi_vix, hyg_trend, jnk_trend, nhnl, spx_vs_credit,
-                    spx_long_term, yield_curve,
-                    values_json, signals_json, payload_json, created_at
-                )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                payload["date"],
-                payload["values"].get("VXST"),
-                payload["values"].get("VIX"),
-                payload["values"].get("VXV"),
-                payload["values"].get("VXMT"),
-                payload["values"].get("HYG"),
-                payload["values"].get("JNK"),
-                payload["signals"].get("multi_vix"),
-                payload["signals"].get("hyg_trend"),
-                payload["signals"].get("jnk_trend"),
-                payload["signals"].get("nhnl"),
-                payload["signals"].get("spx_vs_credit"),
-                payload["signals"].get("spx_long_term"),
-                payload["signals"].get("yield_curve"),
-                json.dumps(payload["values"], separators=(",", ":")),
-                json.dumps(payload["signals"], separators=(",", ":")),
-                json.dumps(payload, separators=(",", ":")),
-                datetime.now(UTC).isoformat(),
-            ),
+            f"INSERT OR REPLACE INTO signals ({names}) VALUES ({marks})",
+            list(row.values()),
         )
         conn.commit()
     finally:
         conn.close()
 
 
-for data_dir in DATA_DIRS:
-    with open(f"{data_dir}/latest.json", "w") as f:
-        json.dump(output, f, indent=2)
-    write_sqlite_snapshot(os.path.join(data_dir, "history.sqlite"), output)
+def last(s):
+    return None if s is None or s.dropna().empty else float(s.dropna().iloc[-1])
+
+
+def rounded(v, nd=2):
+    return None if v is None or (isinstance(v, float) and np.isnan(v)) else round(v, nd)
+
+
+# ---------- MAIN ----------
+def main():
+    # Indices and ETFs.
+    idx = download_fields(
+        ["^VIX", "^GSPC", "HYG", "JNK"], PRICE_PERIOD
+    )["Close"]
+    vix_s = series_or_none(idx, "^VIX")
+    spx = series_or_none(idx, "^GSPC")
+    hyg = series_or_none(idx, "HYG")
+    jnk = series_or_none(idx, "JNK")
+    if vix_s is None or spx is None:
+        raise SystemExit("VIX or S&P 500 not available - cannot proceed")
+
+    # VIX term structure, aligned on common dates. Yahoo has used two ticker
+    # names for each of these Cboe indices; try the current one first.
+    term_candidates = {
+        "VXST": ["^VIX9D", "^VXST"],
+        "VXV": ["^VIX3M", "^VXV"],
+        "VXMT": ["^VIX6M", "^VXMT"],
+    }
+    current = [names[0] for names in term_candidates.values()]
+    term_raw = download_fields(current, "3mo")["Close"]
+    term = {"VIX": vix_s}
+    for name, candidates in term_candidates.items():
+        s = series_or_none(term_raw, candidates[0])
+        if s is None:  # fall back to the legacy ticker only when needed
+            s = series_or_none(download_fields(candidates[1:], "3mo")["Close"], candidates[1])
+        if s is not None:
+            term[name] = s
+    have_curve = all(k in term for k in ["VXST", "VIX", "VXV", "VXMT"])
+    curve = pd.DataFrame(term).dropna() if have_curve else pd.DataFrame()
+    curve_now = curve.iloc[-1].to_dict() if not curve.empty else {"VIX": last(vix_s)}
+
+    # Breadth from S&P 500 members.
+    nh = nl = n = None
+    nhnl, spike_bounce = MISSING, False
+    try:
+        symbols = fetch_sp500_symbols()
+        px = download_fields(symbols, "3mo", fields=("High", "Low"))
+        counts = nhnl_counts(px["High"], px["Low"])
+        counts = counts[counts["n"] > 0]
+        if not counts.empty:
+            nh, nl, n = (int(counts.iloc[-1][c]) for c in ("nh", "nl", "n"))
+            nhnl = nhnl_signal(nh, nl, n)
+            spike_bounce = nhnl_spike_bounce(counts)
+    except Exception as exc:  # network or parsing failure
+        print(f"Warning: NH/NL breadth unavailable ({exc}).")
+
+    yields, _ = fetch_yields()
+
+    hyg_trend = etf_trend_signal(hyg)
+    jnk_trend = etf_trend_signal(jnk)
+
+    signals = {
+        "vix_level": vix_level_signal(last(vix_s)),
+        "multi_vix": multi_vix_signal(curve_now) if have_curve else MISSING,
+        "junk_bonds": junk_bonds_signal(hyg_trend, jnk_trend),
+        "hyg_trend": hyg_trend,
+        "jnk_trend": jnk_trend,
+        "spx_vs_credit": spx_vs_credit_signal(spx, hyg, jnk),
+        "nhnl": nhnl,
+        "spx_long_term": spx_long_term_signal(spx),
+        "yield_curve": yield_curve_signal(yields),
+    }
+    events = {
+        "multi_vix_reentry": multi_vix_reentry(curve) if have_curve else False,
+        "nhnl_spike_bounce": spike_bounce,
+    }
+    values = {
+        "VXST": rounded(curve_now.get("VXST")),
+        "VIX": rounded(last(vix_s)),
+        "VXV": rounded(curve_now.get("VXV")),
+        "VXMT": rounded(curve_now.get("VXMT")),
+        "HYG": rounded(last(hyg)),
+        "JNK": rounded(last(jnk)),
+        "SPX": rounded(last(spx)),
+        "NEW_HIGHS": nh,
+        "NEW_LOWS": nl,
+        "NHNL_UNIVERSE": n,
+    }
+    if yields:
+        values.update({f"Y{k}": rounded(v, 3) for k, v in yields.items()})
+
+    output = {
+        "date": spx.index[-1].strftime("%Y-%m-%d"),
+        "method_version": METHOD_VERSION,
+        "values": values,
+        "signals": signals,
+        "events": events,
+    }
+
+    for data_dir in DATA_DIRS:
+        os.makedirs(data_dir, exist_ok=True)
+        with open(f"{data_dir}/latest.json", "w") as f:
+            json.dump(output, f, indent=2)
+        write_sqlite_snapshot(os.path.join(data_dir, "history.sqlite"), output)
+
+    json.dump(output, sys.stdout, indent=2)
+    print()
+
+
+if __name__ == "__main__":
+    main()
