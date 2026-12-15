@@ -1,24 +1,24 @@
 {
-  "date": "2026-12-11",
+  "date": "2026-12-14",
   "method_version": 2,
   "values": {
-    "VXST": 23.29,
-    "VIX": 23.25,
-    "VXV": 24.22,
-    "VXMT": 24.89,
-    "HYG": 76.12,
-    "JNK": 91.11,
-    "SPX": 7066.17,
-    "NEW_HIGHS": 14,
-    "NEW_LOWS": 115,
+    "VXST": 25.27,
+    "VIX": 23.91,
+    "VXV": 25.06,
+    "VXMT": 25.54,
+    "HYG": 76.1,
+    "JNK": 91.06,
+    "SPX": 6984.58,
+    "NEW_HIGHS": 16,
+    "NEW_LOWS": 120,
     "NHNL_UNIVERSE": 503,
-    "Y3M": 4.36,
-    "Y2Y": 4.78,
-    "Y5Y": 4.78,
-    "Y7Y": 4.84,
-    "Y10Y": 4.93,
-    "Y20Y": 5.35,
-    "Y30Y": 5.3
+    "Y3M": 4.37,
+    "Y2Y": 4.74,
+    "Y5Y": 4.73,
+    "Y7Y": 4.8,
+    "Y10Y": 4.88,
+    "Y20Y": 5.3,
+    "Y30Y": 5.26
   },
   "signals": {
     "vix_level": "bearish",
@@ -32,7 +32,7 @@
     "yield_curve": "normal"
   },
   "events": {
-    "multi_vix_reentry": true,
+    "multi_vix_reentry": false,
     "nhnl_spike_bounce": false
   }
 }
