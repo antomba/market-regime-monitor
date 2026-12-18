@@ -1,38 +1,38 @@
 {
-  "date": "2026-12-17",
+  "date": "2026-12-18",
   "method_version": 2,
   "values": {
-    "VXST": 18.97,
-    "VIX": 20.48,
-    "VXV": 22.33,
-    "VXMT": 23.63,
-    "HYG": 76.23,
-    "JNK": 91.3,
-    "SPX": 7171.48,
-    "NEW_HIGHS": 35,
-    "NEW_LOWS": 59,
+    "VXST": 14.79,
+    "VIX": 17.78,
+    "VXV": 20.54,
+    "VXMT": 22.56,
+    "HYG": 76.01,
+    "JNK": 91.54,
+    "SPX": 7291.8,
+    "NEW_HIGHS": 51,
+    "NEW_LOWS": 5,
     "NHNL_UNIVERSE": 503,
     "Y3M": 4.39,
-    "Y2Y": 4.67,
-    "Y5Y": 4.66,
-    "Y7Y": 4.73,
-    "Y10Y": 4.84,
-    "Y20Y": 5.27,
-    "Y30Y": 5.24
+    "Y2Y": 4.71,
+    "Y5Y": 4.73,
+    "Y7Y": 4.8,
+    "Y10Y": 4.9,
+    "Y20Y": 5.33,
+    "Y30Y": 5.3
   },
   "signals": {
     "vix_level": "bearish",
     "multi_vix": "bullish",
-    "junk_bonds": "bearish",
+    "junk_bonds": "neutral",
     "hyg_trend": "bearish",
-    "jnk_trend": "bearish",
+    "jnk_trend": "neutral",
     "spx_vs_credit": "neutral",
-    "nhnl": "bearish",
+    "nhnl": "bullish",
     "spx_long_term": "bearish",
     "yield_curve": "normal"
   },
   "events": {
     "multi_vix_reentry": false,
-    "nhnl_spike_bounce": true
+    "nhnl_spike_bounce": false
   }
 }
